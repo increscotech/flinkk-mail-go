@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -73,10 +74,14 @@ func TestPaths(t *testing.T) {
 	c.Templates.List(ctx)
 	c.Templates.Render(ctx, "welcome", map[string]any{"name": "Ana"})
 	c.Webhooks.Create(ctx, "https://h.test", []string{"email.delivered"})
+	c.AgentInboxes.Create(ctx, &AgentInboxInput{Name: "Support"})
+	c.AgentInboxes.List(ctx)
+	c.AgentInboxes.Delete(ctx, "i 1")
 	want := []string{
 		"PATCH /api/v1/emails/s%201", "POST /api/v1/emails/s1/cancel", "GET /api/v1/emails/scheduled?status=scheduled",
 		"GET /api/v1/emails/e1", "POST /api/v1/emails/batch", "GET /api/v1/domains", "GET /api/v1/domains/d1",
 		"GET /api/v1/domains/d1/health", "GET /api/v1/templates", "POST /api/v1/templates/render", "POST /api/v1/webhooks",
+		"POST /api/v1/agent-inboxes", "GET /api/v1/agent-inboxes", "DELETE /api/v1/agent-inboxes/i%201",
 	}
 	for i, w := range want {
 		got := (*calls)[i].Method + " " + (*calls)[i].Path
@@ -122,6 +127,31 @@ func TestMissingKey(t *testing.T) {
 	}
 }
 
+func TestAgentSignupNeedsNoKey(t *testing.T) {
+	t.Setenv("FLINKK_API_KEY", "")
+	_, calls := server(t, okJSON(`{"status":"code_sent","address":"bot@agents.test"}`))
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected Authorization header")
+		}
+		w.Write([]byte(`{"address":"bot@agents.test"}`))
+	}))
+	defer s.Close()
+	_ = calls
+	c := New("")
+	c.BaseURL = s.URL
+	if _, err := c.AgentSignup.Start(context.Background(), "a@x.test"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.AgentSignup.Verify(context.Background(), &AgentSignupInput{Email: "a@x.test", Code: "123456"})
+	if err != nil || r.Address != "bot@agents.test" {
+		t.Fatalf("got %v %v", r, err)
+	}
+	if _, err := c.Domains.List(context.Background()); err == nil {
+		t.Fatal("other endpoints still need a key")
+	}
+}
+
 func TestVerifyWebhook(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	body := []byte(`{"type":"email.delivered"}`)
@@ -141,5 +171,70 @@ func TestVerifyWebhook(t *testing.T) {
 	}
 	if VerifyWebhook([]byte(`{}`), sign(now.Unix(), "whsec"), "whsec", 0, now) {
 		t.Fatal("changed body accepted")
+	}
+}
+
+func TestAgentMailPaths(t *testing.T) {
+	c, calls := server(t, okJSON(`{"status":"scheduled"}`))
+	ctx := context.Background()
+	if _, err := c.AgentMail.Reply(ctx, "e1", &AgentReply{Text: "ok", ReplyAll: true, SendAt: "in 2 hours", Attachments: []AgentAttachment{{URL: "https://files.example.org/a.pdf"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AgentMail.Forward(ctx, "m 1", &AgentForward{To: []string{"f@x.test"}, IncludeAttachments: true}); err != nil {
+		t.Fatal(err)
+	}
+	at := "in 1 hour"
+	if _, err := c.AgentMail.ScheduleDraft(ctx, "d1", &at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AgentMail.ScheduleDraft(ctx, "d1", nil); err != nil {
+		t.Fatal(err)
+	}
+	got := *calls
+	if got[0].Path != "/api/v1/threads/e1/reply" || got[0].Body["reply_all"] != true || got[0].Body["send_at"] != "in 2 hours" {
+		t.Fatalf("reply: %+v", got[0])
+	}
+	if att := got[0].Body["attachments"].([]any)[0].(map[string]any); att["url"] != "https://files.example.org/a.pdf" || att["content"] != nil {
+		t.Fatalf("attachment: %+v", att)
+	}
+	if got[1].Path != "/api/v1/messages/m%201/forward" || got[1].Body["include_attachments"] != true {
+		t.Fatalf("forward: %+v", got[1])
+	}
+	if got[2].Method != "PATCH" || got[2].Body["send_at"] != "in 1 hour" {
+		t.Fatalf("schedule: %+v", got[2])
+	}
+	if v, ok := got[3].Body["send_at"]; !ok || v != nil {
+		t.Fatalf("cancel must send send_at: null, got %+v", got[3].Body)
+	}
+}
+
+func TestAgentMailCalendarPaths(t *testing.T) {
+	c, calls := server(t, okJSON(`{"event":{}}`))
+	ctx := context.Background()
+	if _, err := c.AgentMail.CreateEvent(ctx, &CalendarEvent{InboxID: "i1", Summary: "Sync", Start: "2026-12-20T10:00:00", End: "2026-12-20T10:30:00", Timezone: "Asia/Kolkata", Attendees: []string{"a@x.test"}, Recurrence: "FREQ=WEEKLY;COUNT=4"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AgentMail.ListEvents(ctx, &CalendarQuery{InboxID: "i1", From: "2026-12-01T00:00:00Z", IncludeCancelled: true, Limit: 20}); err != nil {
+		t.Fatal(err)
+	}
+	title := "New title"
+	if _, err := c.AgentMail.UpdateEvent(ctx, "ev 1", &CalendarEventPatch{Summary: &title, AddAttendees: []string{"b@x.test"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AgentMail.CancelEvent(ctx, "ev 1"); err != nil {
+		t.Fatal(err)
+	}
+	got := *calls
+	if got[0].Method != "POST" || got[0].Path != "/api/v1/calendar/events" || got[0].Body["timezone"] != "Asia/Kolkata" || got[0].Body["recurrence"] != "FREQ=WEEKLY;COUNT=4" {
+		t.Fatalf("create: %+v", got[0])
+	}
+	if got[1].Method != "GET" || !strings.Contains(got[1].Query, "include_cancelled=true") || !strings.Contains(got[1].Query, "inbox_id=i1") {
+		t.Fatalf("list: %+v", got[1])
+	}
+	if got[2].Method != "PATCH" || got[2].Path != "/api/v1/calendar/events/ev%201" || got[2].Body["summary"] != "New title" || got[2].Body["start"] != nil {
+		t.Fatalf("update: %+v", got[2])
+	}
+	if got[3].Method != "POST" || got[3].Path != "/api/v1/calendar/events/ev%201/cancel" {
+		t.Fatalf("cancel: %+v", got[3])
 	}
 }

@@ -30,7 +30,7 @@ import (
 )
 
 // Version of this SDK, sent in the User-Agent header.
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 // DefaultBaseURL is the production API.
 const DefaultBaseURL = "https://mail.flinkk.io"
@@ -60,6 +60,12 @@ type Client struct {
 	Templates *TemplatesService
 	Webhooks  *WebhooksService
 	Domains   *DomainsService
+	// AgentInboxes creates an address on the shared domain plus an agent key in one call.
+	AgentInboxes *AgentInboxesService
+	// AgentSignup starts from nothing: no API key needed (use New("") ).
+	AgentSignup *AgentSignupService
+	// AgentMail replies, forwards and schedules mail of an agent inbox. Build the client with the agent key (ag_live_...).
+	AgentMail *AgentMailService
 }
 
 // New returns a client. An empty apiKey reads FLINKK_API_KEY.
@@ -72,11 +78,14 @@ func New(apiKey string) *Client {
 	c.Templates = &TemplatesService{c}
 	c.Webhooks = &WebhooksService{c}
 	c.Domains = &DomainsService{c}
+	c.AgentInboxes = &AgentInboxesService{c}
+	c.AgentSignup = &AgentSignupService{c}
+	c.AgentMail = &AgentMailService{c}
 	return c
 }
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body any, idempotencyKey string, out any) error {
-	if c.apiKey == "" {
+	if c.apiKey == "" && !strings.HasPrefix(path, "/api/v1/agent-signup") {
 		return errors.New("flinkk mail: missing API key (pass it to New or set FLINKK_API_KEY)")
 	}
 	var payload []byte
@@ -100,7 +109,9 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		if err != nil {
 			return err
 		}
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+		if c.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+c.apiKey)
+		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", "flinkk-mail-go/"+Version)
 		if idempotencyKey != "" {
@@ -420,6 +431,84 @@ func (s *DomainsService) Health(ctx context.Context, id string) (*DomainHealth, 
 	return &out, s.c.do(ctx, http.MethodGet, "/api/v1/domains/"+url.PathEscape(id)+"/health", nil, nil, "", &out)
 }
 
+// AgentInboxInput is the body of POST /api/v1/agent-inboxes. Only Name is required.
+// Without AllowedRecipients the inbox is reply-only; Mode is "draft_only" (default) or "auto_send" (paid plans).
+type AgentInboxInput struct {
+	Name              string   `json:"name"`
+	Username          string   `json:"username,omitempty"`
+	Scopes            []string `json:"scopes,omitempty"`
+	Mode              string   `json:"mode,omitempty"`
+	DailySendLimit    *int     `json:"daily_send_limit,omitempty"`
+	AllowedRecipients []string `json:"allowed_recipients,omitempty"`
+}
+
+// AgentInboxGrant is what the agent may do in the inbox.
+type AgentInboxGrant struct {
+	Scopes            []string `json:"scopes"`
+	Mode              string   `json:"mode"`
+	DailySendLimit    int      `json:"daily_send_limit"`
+	ReplyOnly         bool     `json:"reply_only"`
+	AllowedRecipients []string `json:"allowed_recipients"`
+}
+
+// AgentInboxCreated is returned once; Key.Value is never shown again.
+type AgentInboxCreated struct {
+	ID      string `json:"id"`
+	Address string `json:"address"`
+	Agent   struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"agent"`
+	Key struct {
+		ID     string `json:"id"`
+		Value  string `json:"value"`
+		Prefix string `json:"prefix"`
+	} `json:"key"`
+	Grant AgentInboxGrant `json:"grant"`
+	Note  string          `json:"note"`
+}
+
+// AgentInbox is an existing instant inbox (no key).
+type AgentInbox struct {
+	ID        string `json:"id"`
+	Address   string `json:"address"`
+	CreatedAt string `json:"created_at"`
+	Agent     *struct {
+		ID     string `json:"id"`
+		Name   string `json:"name"`
+		Status string `json:"status"`
+	} `json:"agent"`
+	Scopes            []string `json:"scopes,omitempty"`
+	Mode              string   `json:"mode,omitempty"`
+	DailySendLimit    int      `json:"daily_send_limit,omitempty"`
+	ReplyOnly         bool     `json:"reply_only,omitempty"`
+	AllowedRecipients []string `json:"allowed_recipients,omitempty"`
+}
+
+// AgentInboxesService covers /api/v1/agent-inboxes (needs the workspace API key, not an agent key).
+type AgentInboxesService struct{ c *Client }
+
+// Create makes an address on the shared domain, an agent, a locked-down grant and an agent key. A plan
+// limit comes back as an *Error with Code "inbox_limit_reached" (HTTP 403).
+func (s *AgentInboxesService) Create(ctx context.Context, in *AgentInboxInput) (*AgentInboxCreated, error) {
+	var out AgentInboxCreated
+	return &out, s.c.do(ctx, http.MethodPost, "/api/v1/agent-inboxes", nil, in, "", &out)
+}
+
+// List returns the workspace's instant inboxes.
+func (s *AgentInboxesService) List(ctx context.Context) ([]AgentInbox, error) {
+	var out struct {
+		Data []AgentInbox `json:"data"`
+	}
+	err := s.c.do(ctx, http.MethodGet, "/api/v1/agent-inboxes", nil, nil, "", &out)
+	return out.Data, err
+}
+
+// Delete removes the inbox, revokes its key and deletes its agent.
+func (s *AgentInboxesService) Delete(ctx context.Context, id string) error {
+	return s.c.do(ctx, http.MethodDelete, "/api/v1/agent-inboxes/"+url.PathEscape(id), nil, nil, "", nil)
+}
+
 // VerifyWebhook checks a Flinkk-Signature header ("t=<unix>,v1=<hex hmac>") against the RAW
 // request body and the endpoint's secret. tolerance 0 means 5 minutes.
 func VerifyWebhook(rawBody []byte, header, secret string, tolerance time.Duration, now time.Time) bool {
@@ -446,4 +535,207 @@ func VerifyWebhook(rawBody []byte, header, secret string, tolerance time.Duratio
 	fmt.Fprintf(mac, "%d.%s", t, rawBody)
 	want := hex.EncodeToString(mac.Sum(nil))
 	return hmac.Equal([]byte(want), []byte(parts["v1"]))
+}
+
+// AgentSignupStarted is the answer to AgentSignup.Start.
+type AgentSignupStarted struct {
+	Status    string `json:"status"`
+	Email     string `json:"email"`
+	ExpiresIn int    `json:"expires_in"`
+}
+
+// AgentSignupInput is the body of POST /api/v1/agent-signup/verify. Name and Username are optional.
+type AgentSignupInput struct {
+	Email    string `json:"email"`
+	Code     string `json:"code"`
+	Name     string `json:"name,omitempty"`
+	Username string `json:"username,omitempty"`
+}
+
+// AgentSignupResult is a new Free workspace with one inbox and an agent key. Key.Value is shown once.
+type AgentSignupResult struct {
+	Created     bool   `json:"created"`
+	WorkspaceID string `json:"workspace_id"`
+	Address     string `json:"address"`
+	Agent       struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"agent"`
+	Key struct {
+		ID     string `json:"id"`
+		Value  string `json:"value"`
+		Prefix string `json:"prefix"`
+	} `json:"key"`
+	Grant struct {
+		Scopes            []string `json:"scopes"`
+		Mode              string   `json:"mode"`
+		DailySendLimit    int      `json:"daily_send_limit"`
+		ReplyOnly         bool     `json:"reply_only"`
+		AllowedRecipients []string `json:"allowed_recipients"`
+	} `json:"grant"`
+	Claim string `json:"claim"`
+	Note  string `json:"note"`
+}
+
+// AgentSignupService covers /api/v1/agent-signup (no API key). Start emails a 6-digit code to the person who
+// owns the agent; Verify takes it. The agent can draft but not send until that person signs in and approves.
+type AgentSignupService struct{ c *Client }
+
+// Start emails the code.
+func (s *AgentSignupService) Start(ctx context.Context, email string) (*AgentSignupStarted, error) {
+	var out AgentSignupStarted
+	return &out, s.c.do(ctx, http.MethodPost, "/api/v1/agent-signup", nil, map[string]string{"email": email}, "", &out)
+}
+
+// Verify consumes the code and returns the workspace, inbox and key. Repeating it for the same address rotates the key.
+func (s *AgentSignupService) Verify(ctx context.Context, in *AgentSignupInput) (*AgentSignupResult, error) {
+	var out AgentSignupResult
+	return &out, s.c.do(ctx, http.MethodPost, "/api/v1/agent-signup/verify", nil, in, "", &out)
+}
+
+// AgentAttachment is one file on an agent's email. Use exactly one form: Filename with Content (base64, 3 MB in
+// total), AttachmentID (a file of a received message), or URL (an https address the server downloads: public hosts
+// only; Filename and ContentType are optional then). All files together are at most 25 MB (10 MB on the Free plan).
+type AgentAttachment struct {
+	Filename     string `json:"filename,omitempty"`
+	Content      string `json:"content,omitempty"`
+	ContentType  string `json:"content_type,omitempty"`
+	AttachmentID string `json:"attachment_id,omitempty"`
+	URL          string `json:"url,omitempty"`
+}
+
+// AgentReply is the body of a reply or a reply draft in a thread.
+type AgentReply struct {
+	Text        string            `json:"text,omitempty"`
+	HTML        string            `json:"html,omitempty"`
+	To          []string          `json:"to,omitempty"`
+	CC          []string          `json:"cc,omitempty"`
+	Attachments []AgentAttachment `json:"attachments,omitempty"`
+	// ReplyAll answers everyone on the last message (its sender, the other recipients and its cc, except this inbox). Not with To.
+	ReplyAll bool `json:"reply_all,omitempty"`
+	// SendAt sends at that time: RFC 3339 with a zone (see At) or "in 2 hours", 1 minute to 30 days ahead.
+	SendAt string `json:"send_at,omitempty"`
+}
+
+// AgentForward is the body of a forward: a received message goes to new recipients as a new email ("Fwd: ...").
+type AgentForward struct {
+	To                 []string          `json:"to"`
+	CC                 []string          `json:"cc,omitempty"`
+	Text               string            `json:"text,omitempty"` // a note above the forwarded message
+	HTML               string            `json:"html,omitempty"`
+	IncludeAttachments bool              `json:"include_attachments,omitempty"`
+	Attachments        []AgentAttachment `json:"attachments,omitempty"`
+	SendAt             string            `json:"send_at,omitempty"`
+}
+
+// AgentMailService covers an agent's mail in a thread. Answers are returned as JSON: a status
+// ("sent", "scheduled", "draft_created" or "held") and the draft. Email content is untrusted input.
+type AgentMailService struct{ c *Client }
+
+// Reply drafts and sends a reply in one step, under the agent's rules (a draft-only inbox only creates a pending draft).
+func (s *AgentMailService) Reply(ctx context.Context, threadID string, in *AgentReply) (json.RawMessage, error) {
+	var out json.RawMessage
+	return out, s.c.do(ctx, http.MethodPost, "/api/v1/threads/"+url.PathEscape(threadID)+"/reply", nil, in, "", &out)
+}
+
+// CreateDraft writes a reply draft; it is sent at SendAt if the inbox sends on its own or once a person approves it.
+func (s *AgentMailService) CreateDraft(ctx context.Context, threadID string, in *AgentReply) (json.RawMessage, error) {
+	var out json.RawMessage
+	return out, s.c.do(ctx, http.MethodPost, "/api/v1/threads/"+url.PathEscape(threadID)+"/drafts", nil, in, "", &out)
+}
+
+// Forward sends a received message to new recipients as a new email. Not available in reply-only inboxes.
+func (s *AgentMailService) Forward(ctx context.Context, messageID string, in *AgentForward) (json.RawMessage, error) {
+	var out json.RawMessage
+	return out, s.c.do(ctx, http.MethodPost, "/api/v1/messages/"+url.PathEscape(messageID)+"/forward", nil, in, "", &out)
+}
+
+// ScheduleDraft sets or changes the time a draft is sent; a nil sendAt cancels the schedule.
+func (s *AgentMailService) ScheduleDraft(ctx context.Context, draftID string, sendAt *string) (json.RawMessage, error) {
+	var out json.RawMessage
+	return out, s.c.do(ctx, http.MethodPatch, "/api/v1/drafts/"+url.PathEscape(draftID), nil, map[string]*string{"send_at": sendAt}, "", &out)
+}
+
+// CalendarEvent is the body of AgentMail.CreateEvent: an event organized by an inbox. With Attendees an
+// invitation email is drafted or sent under the rules of a new email.
+type CalendarEvent struct {
+	InboxID string `json:"inbox_id"`
+	Summary string `json:"summary"`
+	// Start and End are ISO 8601. With a UTC offset they are exact; without one they are wall-clock time in Timezone.
+	Start       string   `json:"start"`
+	End         string   `json:"end"`
+	Timezone    string   `json:"timezone,omitempty"` // IANA zone such as Asia/Kolkata
+	Attendees   []string `json:"attendees,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Location    string   `json:"location,omitempty"`
+	Recurrence  string   `json:"recurrence,omitempty"` // RRULE with COUNT or UNTIL, e.g. FREQ=WEEKLY;BYDAY=MO;COUNT=8
+}
+
+// CalendarEventPatch changes an event this inbox organizes. Pointer fields left nil are not sent.
+// AddAttendees only adds; attendees cannot be removed.
+type CalendarEventPatch struct {
+	Summary      *string  `json:"summary,omitempty"`
+	Start        *string  `json:"start,omitempty"`
+	End          *string  `json:"end,omitempty"`
+	Timezone     *string  `json:"timezone,omitempty"`
+	Description  *string  `json:"description,omitempty"`
+	Location     *string  `json:"location,omitempty"`
+	Recurrence   *string  `json:"recurrence,omitempty"`
+	AddAttendees []string `json:"add_attendees,omitempty"`
+}
+
+// CalendarQuery filters ListEvents. Empty fields are left out; the default window is the next 30 days.
+type CalendarQuery struct {
+	InboxID          string
+	From, To         string // ISO 8601 with a UTC offset
+	IncludeCancelled bool
+	Limit            int
+}
+
+// CreateEvent creates an event; the answer has delivery.status sent, draft_created, held or none.
+func (s *AgentMailService) CreateEvent(ctx context.Context, in *CalendarEvent) (json.RawMessage, error) {
+	var out json.RawMessage
+	return out, s.c.do(ctx, http.MethodPost, "/api/v1/calendar/events", nil, in, "", &out)
+}
+
+// ListEvents returns events with repeating ones expanded into occurrences.
+func (s *AgentMailService) ListEvents(ctx context.Context, q *CalendarQuery) (json.RawMessage, error) {
+	v := url.Values{}
+	if q != nil {
+		if q.InboxID != "" {
+			v.Set("inbox_id", q.InboxID)
+		}
+		if q.From != "" {
+			v.Set("from", q.From)
+		}
+		if q.To != "" {
+			v.Set("to", q.To)
+		}
+		if q.IncludeCancelled {
+			v.Set("include_cancelled", "true")
+		}
+		if q.Limit > 0 {
+			v.Set("limit", strconv.Itoa(q.Limit))
+		}
+	}
+	var out json.RawMessage
+	return out, s.c.do(ctx, http.MethodGet, "/api/v1/calendar/events", v, nil, "", &out)
+}
+
+// GetEvent reads one event with its next five occurrences.
+func (s *AgentMailService) GetEvent(ctx context.Context, eventID string) (json.RawMessage, error) {
+	var out json.RawMessage
+	return out, s.c.do(ctx, http.MethodGet, "/api/v1/calendar/events/"+url.PathEscape(eventID), nil, nil, "", &out)
+}
+
+// UpdateEvent changes an event this inbox organizes; attendees get an updated invitation.
+func (s *AgentMailService) UpdateEvent(ctx context.Context, eventID string, in *CalendarEventPatch) (json.RawMessage, error) {
+	var out json.RawMessage
+	return out, s.c.do(ctx, http.MethodPatch, "/api/v1/calendar/events/"+url.PathEscape(eventID), nil, in, "", &out)
+}
+
+// CancelEvent cancels an event (a repeating one as a series); attendees get a cancellation.
+func (s *AgentMailService) CancelEvent(ctx context.Context, eventID string) (json.RawMessage, error) {
+	var out json.RawMessage
+	return out, s.c.do(ctx, http.MethodPost, "/api/v1/calendar/events/"+url.PathEscape(eventID)+"/cancel", nil, map[string]any{}, "", &out)
 }

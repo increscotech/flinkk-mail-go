@@ -31,18 +31,11 @@ fmt.Println(health.Grade, health.Score)
 ok := flinkkmail.VerifyWebhook(rawBody, r.Header.Get("Flinkk-Signature"), secret, 0, time.Now())
 ```
 
-Covers emails (send, schedule, batch, get, list, stats, reschedule, cancel), templates, webhooks and domains
+Covers emails (send, schedule, batch, get, list, reschedule, cancel), templates, webhooks and domains
 (list, records, health check). Errors are `*flinkkmail.Error` with `Status`, `Code` and `RetryAfter`. Reads and
 sends with an idempotency key are retried on 429 and 5xx; other sends never are, so they cannot duplicate.
 
-## Install
+Agent streaming: `client.AgentMail.Listen(ctx, &flinkkmail.ListenOptions{Events: []string{"thread.new_message"}}, func(e flinkkmail.StreamEvent) error { ... })`
+blocks until `ctx` is cancelled, reconnecting with `Last-Event-ID`, backing off after errors and skipping duplicates. Use an agent key.
 
-```bash
-go get github.com/increscotech/flinkk-mail-go@latest
-```
-
-Needs Go 1.21 or later and has no dependencies. Docs: https://mail.flinkk.io/docs/sdks
-
-## License
-
-MIT
+**Install:** `go get github.com/increscotech/flinkk-mail-go@latest`. That public repository is the published copy of this folder.
